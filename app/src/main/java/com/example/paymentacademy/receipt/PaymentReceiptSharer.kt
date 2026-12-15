@@ -14,41 +14,58 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.example.paymentacademy.R
 import com.example.paymentacademy.data.model.PaymentSummary
+import com.example.paymentacademy.domain.CurrencyFormatter
 import java.io.File
 import java.io.FileOutputStream
-import java.text.NumberFormat
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 data class PaymentReceiptData(
   val memberName: String,
   val amount: Double,
+  val pendingAmount: Double = 0.0,
+  val currency: String = "NIO",
   val paidOn: String,
   val paymentType: String,
   val paymentMethod: String,
-  val validFrom: String,
-  val validUntil: String,
+  val validFrom: String? = null,
+  val validUntil: String? = null,
   val reference: String?,
+  val receiptNumber: String? = null,
+  val memberDocument: String? = null,
+  val quantity: Int = 1,
+  val unitPrice: Double? = null,
+  val isConceptSale: Boolean = false,
 )
 
 object PaymentReceiptSharer {
   private const val WIDTH = 1080
-  private const val HEIGHT = 1350
+  private const val HEIGHT = 1880
   private val locale = Locale.forLanguageTag("es-CO")
   private val longDate = DateTimeFormatter.ofPattern("d 'de' MMMM 'de' uuuu", locale)
+  private val generatedAtFormat = DateTimeFormatter.ofPattern("d MMM uuuu, h:mm a", locale)
 
   fun share(context: Context, payment: PaymentSummary): Boolean = share(
     context,
     PaymentReceiptData(
-      memberName = payment.memberName,
+      memberName = payment.displayCustomerName,
       amount = payment.amount,
+      pendingAmount = payment.pendingAmount,
+      currency = payment.currency,
       paidOn = payment.paidOn,
-      paymentType = paymentTypeLabel(context, payment.paymentType),
+      paymentType = payment.conceptName?.takeIf { it.isNotBlank() }
+        ?: paymentTypeLabel(context, payment.paymentType),
       paymentMethod = paymentMethodLabel(context, payment.paymentMethod),
-      validFrom = payment.validFrom ?: payment.paidOn,
-      validUntil = payment.validUntil ?: payment.paidOn,
+      validFrom = if (payment.hasValidity) payment.validFrom else null,
+      validUntil = if (payment.hasValidity) payment.validUntil else null,
       reference = payment.reference,
+      receiptNumber = payment.id,
+      memberDocument = if (payment.isGenericMember) null else payment.memberDocument,
+      quantity = payment.quantity.coerceAtLeast(1),
+      unitPrice = payment.unitPrice,
+      isConceptSale = payment.isMultiItemOrGenericSale,
     ),
   )
 
@@ -116,18 +133,43 @@ object PaymentReceiptSharer {
     )
     paint.style = Paint.Style.FILL
 
-    drawText(canvas, paint, context.getString(com.example.paymentacademy.R.string.app_name), 190f, 100f, 40f, Color.WHITE, true)
+    drawText(canvas, paint, context.getString(R.string.app_name), 190f, 100f, 40f, Color.WHITE, true)
     drawText(canvas, paint, "COMPROBANTE DE PAGO", 190f, 157f, 48f, Color.WHITE, true)
     drawText(canvas, paint, "Pago recibido correctamente", 190f, 207f, 28f, Color.rgb(255, 224, 211))
+    data.receiptNumber?.takeIf { it.isNotBlank() }?.let { number ->
+      drawText(
+        canvas,
+        paint,
+        "N.º ${number.take(8).uppercase()}",
+        970f,
+        235f,
+        24f,
+        Color.rgb(255, 224, 211),
+        true,
+        Paint.Align.RIGHT,
+      )
+    }
 
     paint.color = Color.WHITE
-    canvas.drawRoundRect(RectF(56f, 304f, 1024f, 1250f), 32f, 32f, paint)
+    canvas.drawRoundRect(RectF(56f, 304f, 1024f, 1770f), 32f, 32f, paint)
 
-    drawText(canvas, paint, "TOTAL PAGADO", 540f, 395f, 27f, Color.rgb(118, 95, 82), true, Paint.Align.CENTER)
+    val isPartial = data.pendingAmount > 0.0
+
     drawText(
       canvas,
       paint,
-      NumberFormat.getCurrencyInstance(locale).format(data.amount),
+      if (isPartial) "TOTAL ABONADO" else "TOTAL PAGADO",
+      540f,
+      395f,
+      27f,
+      Color.rgb(118, 95, 82),
+      true,
+      Paint.Align.CENTER,
+    )
+    drawText(
+      canvas,
+      paint,
+      CurrencyFormatter.formatCurrency(data.amount, data.currency),
       540f,
       480f,
       67f,
@@ -135,25 +177,73 @@ object PaymentReceiptSharer {
       true,
       Paint.Align.CENTER,
     )
-    paint.color = Color.rgb(221, 243, 228)
+    paint.color = if (isPartial) Color.rgb(254, 243, 199) else Color.rgb(221, 243, 228)
     canvas.drawRoundRect(RectF(390f, 515f, 690f, 575f), 30f, 30f, paint)
-    drawText(canvas, paint, "PAGO CONFIRMADO", 540f, 555f, 23f, Color.rgb(23, 107, 58), true, Paint.Align.CENTER)
+    drawText(
+      canvas,
+      paint,
+      if (isPartial) "ABONO PARCIAL" else "PAGO CONFIRMADO",
+      540f,
+      555f,
+      23f,
+      if (isPartial) Color.rgb(180, 83, 9) else Color.rgb(23, 107, 58),
+      true,
+      Paint.Align.CENTER,
+    )
 
     paint.color = Color.rgb(232, 220, 212)
     canvas.drawRect(105f, 625f, 975f, 627f, paint)
 
-    var y = 700f
+    var y = 690f
     y = drawRow(canvas, paint, "RECIBIDO DE", data.memberName, y)
+    data.memberDocument?.takeIf { it.isNotBlank() }?.let { document ->
+      y = drawRow(canvas, paint, "DOCUMENTO", document, y)
+    }
     y = drawRow(canvas, paint, "CONCEPTO", data.paymentType, y)
+    if (data.isConceptSale) {
+      val qty = data.quantity.coerceAtLeast(1)
+      val resolvedUnit = data.unitPrice ?: ((data.amount + data.pendingAmount) / qty)
+      y = drawRow(
+        canvas,
+        paint,
+        "CANTIDAD Y PRECIO UNITARIO",
+        "$qty × ${CurrencyFormatter.formatCurrency(resolvedUnit, data.currency)}",
+        y,
+      )
+    }
+    if (isPartial) {
+      val hasValidityDates = !data.validFrom.isNullOrBlank() && !data.validUntil.isNullOrBlank()
+      val totalLabel = when {
+        data.isConceptSale -> "TOTAL DE LA VENTA"
+        hasValidityDates -> "VALOR TOTAL DEL PERÍODO"
+        else -> "VALOR TOTAL DEL CONCEPTO"
+      }
+      y = drawRow(
+        canvas,
+        paint,
+        totalLabel,
+        CurrencyFormatter.formatCurrency(data.amount + data.pendingAmount, data.currency),
+        y,
+      )
+      y = drawRow(
+        canvas,
+        paint,
+        "SALDO PENDIENTE",
+        CurrencyFormatter.formatCurrency(data.pendingAmount, data.currency),
+        y,
+      )
+    }
     y = drawRow(canvas, paint, "MÉTODO", data.paymentMethod, y)
     y = drawRow(canvas, paint, "FECHA DE PAGO", formatDate(data.paidOn), y)
-    y = drawRow(
-      canvas,
-      paint,
-      "VIGENCIA",
-      "${formatDate(data.validFrom)} – ${formatDate(data.validUntil)}",
-      y,
-    )
+    if (!data.validFrom.isNullOrBlank() && !data.validUntil.isNullOrBlank()) {
+      y = drawRow(
+        canvas,
+        paint,
+        "VIGENCIA",
+        "${formatDate(data.validFrom)} – ${formatDate(data.validUntil)}",
+        y,
+      )
+    }
     data.reference?.takeIf { it.isNotBlank() }?.let { reference ->
       drawRow(canvas, paint, "REFERENCIA", reference, y)
     }
@@ -163,8 +253,19 @@ object PaymentReceiptSharer {
       paint,
       "Gracias por tu pago",
       540f,
-      1300f,
+      1820f,
       27f,
+      Color.rgb(118, 95, 82),
+      false,
+      Paint.Align.CENTER,
+    )
+    drawText(
+      canvas,
+      paint,
+      "Generado: ${LocalDateTime.now().format(generatedAtFormat)}",
+      540f,
+      1855f,
+      20f,
       Color.rgb(118, 95, 82),
       false,
       Paint.Align.CENTER,
@@ -174,8 +275,46 @@ object PaymentReceiptSharer {
 
   private fun drawRow(canvas: Canvas, paint: Paint, label: String, value: String, y: Float): Float {
     drawText(canvas, paint, label, 115f, y, 23f, Color.rgb(118, 95, 82), true)
-    drawText(canvas, paint, value, 115f, y + 48f, 33f, Color.rgb(37, 26, 20), false)
-    return y + 116f
+    paint.textSize = 33f
+    paint.typeface = android.graphics.Typeface.DEFAULT
+    val lines = wrapText(value, paint, 850f, maxLines = 2)
+    lines.forEachIndexed { index, line ->
+      drawText(
+        canvas,
+        paint,
+        line,
+        115f,
+        y + 48f + (index * 40f),
+        33f,
+        Color.rgb(37, 26, 20),
+        false,
+      )
+    }
+    return y + 112f + ((lines.size - 1).coerceAtLeast(0) * 40f)
+  }
+
+  private fun wrapText(text: String, paint: Paint, maxWidth: Float, maxLines: Int): List<String> {
+    val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (words.isEmpty()) return listOf("")
+    val lines = mutableListOf<String>()
+    var current = ""
+    for (word in words) {
+      val candidate = if (current.isEmpty()) word else "$current $word"
+      if (paint.measureText(candidate) <= maxWidth || current.isEmpty()) {
+        current = candidate
+      } else {
+        lines += current
+        current = word
+        if (lines.size == maxLines - 1) break
+      }
+    }
+    if (lines.size < maxLines && current.isNotEmpty()) lines += current
+    if (lines.size == maxLines && words.joinToString(" ") != lines.joinToString(" ")) {
+      var last = lines.last()
+      while (last.isNotEmpty() && paint.measureText("$last…") > maxWidth) last = last.dropLast(1)
+      lines[lines.lastIndex] = "$last…"
+    }
+    return lines
   }
 
   private fun drawText(
@@ -193,7 +332,7 @@ object PaymentReceiptSharer {
     paint.textSize = size
     paint.textAlign = align
     paint.typeface = if (bold) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
-    canvas.drawText(text.take(52), x, y, paint)
+    canvas.drawText(text, x, y, paint)
   }
 
   private fun formatDate(value: String): String =
@@ -205,6 +344,7 @@ object PaymentReceiptSharer {
       "enrollment" -> R.string.type_enrollment
       "class_package" -> R.string.type_class_package
       "personal_training" -> R.string.type_personal_training
+      "concept" -> R.string.type_concept
       else -> R.string.type_other
     },
   )

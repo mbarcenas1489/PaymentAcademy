@@ -9,6 +9,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.paymentacademy.data.remote.SupabaseProvider
+import com.example.paymentacademy.data.repository.SupabaseConceptRepository
 import com.example.paymentacademy.data.repository.SupabaseMemberRepository
 import com.example.paymentacademy.data.repository.SupabasePaymentRepository
 import io.github.jan.supabase.auth.auth
@@ -18,22 +19,22 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
 
     override suspend fun doWork(): Result {
         return try {
-            // Garantizar que la sesión esté cargada antes de interactuar en segundo plano
             SupabaseProvider.client.auth.awaitInitialization()
             if (SupabaseProvider.client.auth.currentSessionOrNull() == null) {
                 return Result.success()
             }
 
+            val conceptRepo = SupabaseConceptRepository(SupabaseProvider.client, applicationContext)
             val memberRepo = SupabaseMemberRepository(SupabaseProvider.client, applicationContext)
             val paymentRepo = SupabasePaymentRepository(SupabaseProvider.client, applicationContext)
 
+            conceptRepo.sync()
             memberRepo.sync()
             paymentRepo.sync()
 
             Result.success()
         } catch (e: Exception) {
             android.util.Log.e("SyncWorker", "Error de sincronización en segundo plano", e)
-            // Si no hay conexión o falla el servidor, WorkManager reintentará más tarde
             Result.retry()
         }
     }
@@ -51,7 +52,7 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             WorkManager.getInstance(context).enqueueUniqueWork(
                 "PaymentAcademySync",
                 ExistingWorkPolicy.KEEP,
-                request
+                request,
             )
         }
     }

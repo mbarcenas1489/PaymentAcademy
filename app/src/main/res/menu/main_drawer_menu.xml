@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group android:id="@+id/nav_group_main">
+        <item
+            android:id="@+id/nav_sales"
+            android:icon="@drawable/ic_sales"
+            android:title="@string/sales_title" />
+        <item
+            android:id="@+id/nav_members"
+            android:icon="@drawable/ic_members"
+            android:title="@string/members_title" />
+    </group>
+
+    <group android:id="@+id/nav_group_account">
+        <item
+            android:id="@+id/nav_logout"
+            android:icon="@drawable/ic_logout"
+            android:title="@string/sign_out" />
+    </group>
+</menu>
