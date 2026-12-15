@@ -16,9 +16,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.example.paymentacademy.data.model.Concept
 import com.example.paymentacademy.data.model.Member
 import com.example.paymentacademy.data.model.MemberTariffValue
 import com.example.paymentacademy.data.remote.SupabaseProvider
+import com.example.paymentacademy.data.repository.SupabaseConceptRepository
 import com.example.paymentacademy.data.repository.SupabaseMemberRepository
 import com.example.paymentacademy.data.repository.SupabasePaymentRepository
 import com.example.paymentacademy.databinding.ActivityPaymentFormBinding
@@ -41,13 +43,20 @@ class PaymentFormActivity : AppCompatActivity() {
     PaymentFormViewModelFactory(
       SupabasePaymentRepository(SupabaseProvider.client, applicationContext),
       SupabaseMemberRepository(SupabaseProvider.client, applicationContext),
+      SupabaseConceptRepository(SupabaseProvider.client, applicationContext),
     )
   }
   private val paymentId: String? by lazy { intent.getStringExtra(EXTRA_PAYMENT_ID) }
   private val lockedMemberId: String? by lazy { intent.getStringExtra(EXTRA_MEMBER_ID) }
-  private var currentStep = 1
+  private val initialConceptId: String? by lazy { intent.getStringExtra(EXTRA_CONCEPT_ID) }
+  private val initialPaymentType: String? by lazy { intent.getStringExtra(EXTRA_PAYMENT_TYPE) }
+
+  private var currentStep = STEP_MEMBER
   private var allMembers: List<Member> = emptyList()
+  private var availableConcepts: List<Concept> = emptyList()
   private var selectedMember: Member? = null
+  private var selectedConcept: Concept? = null
+  private var initialConceptApplied = false
   private var membersLoaded = false
   private var savedDialogVisible = false
   private var savedPaymentId: String? = null
@@ -75,13 +84,13 @@ class PaymentFormActivity : AppCompatActivity() {
     binding.membersList.adapter = memberAdapter
     populateExistingPayment()
     configureCurrencySelector()
-    configureDropdowns()
+    configureMethodDropdown()
     configureDatePickers()
     configureNavigation()
     binding.memberSearchInput.doAfterTextChanged { filterMembers(it?.toString().orEmpty()) }
     binding.amountInput.doAfterTextChanged { updatePartialPaymentBanner() }
     binding.monthlyTariffLabel.setOnClickListener {
-      binding.amountInput.setText(plainAmount(expectedMonthlyAmount()))
+      expectedTargetAmount()?.let { binding.amountInput.setText(plainAmount(it)) }
     }
     binding.cancelButton.setOnClickListener { finish() }
 
@@ -90,8 +99,16 @@ class PaymentFormActivity : AppCompatActivity() {
         viewModel.uiState.collect(::render)
       }
     }
-    binding.stepProgress.max = visibleStepCount()
-    showStep(firstStep())
+    showStep(activeSteps().first())
+  }
+
+  private fun isMonthlyFeeSelected(): Boolean = selectedConcept?.isMonthlyFee == true
+
+  private fun activeSteps(): List<Int> = buildList {
+    if (lockedMemberId == null) add(STEP_MEMBER)
+    add(STEP_DETAILS)
+    if (isMonthlyFeeSelected()) add(STEP_VALIDITY)
+    add(STEP_OPTIONAL)
   }
 
   private fun configureCurrencySelector() = with(binding) {
@@ -113,11 +130,12 @@ class PaymentFormActivity : AppCompatActivity() {
       }
       if (previousCurrency == newCurrency) return@addOnButtonCheckedListener
       val currentVal = parseAmount()
-      val previousDefault = expectedMonthlyAmount(previousCurrency)
+      val previousDefault = expectedTargetAmount(previousCurrency)
       selectedCurrency = newCurrency
       applyCurrencyUi()
-      if (currentVal == null || currentVal == previousDefault) {
-        amountInput.setText(plainAmount(expectedMonthlyAmount()))
+      val newDefault = expectedTargetAmount(newCurrency)
+      if (newDefault != null && (currentVal == null || currentVal == previousDefault)) {
+        amountInput.setText(plainAmount(newDefault))
       }
       updatePartialPaymentBanner()
     }
@@ -125,11 +143,20 @@ class PaymentFormActivity : AppCompatActivity() {
 
   private fun applyCurrencyUi() = with(binding) {
     amountLayout.prefixText = "${CurrencyFormatter.currencySymbol(selectedCurrency)} "
-    val expected = expectedMonthlyAmount()
-    val hasCustom = hasMemberCustomTariff(selectedCurrency)
-    val badgeLabel = if (hasCustom) "Tarifa Miembro" else "Tarifa Global"
-    monthlyTariffLabel.text =
-      "$badgeLabel: ${CurrencyFormatter.formatCurrency(expected, selectedCurrency)}"
+    val expected = expectedTargetAmount()
+    if (isMonthlyFeeSelected() && expected != null) {
+      monthlyTariffLabel.visibility = View.VISIBLE
+      val hasCustom = hasMemberCustomTariff(selectedCurrency)
+      val badgeLabel = if (hasCustom) "Tarifa Miembro" else "Tarifa Global"
+      monthlyTariffLabel.text =
+        "$badgeLabel: ${CurrencyFormatter.formatCurrency(expected, selectedCurrency)}"
+    } else if (expected != null) {
+      monthlyTariffLabel.visibility = View.VISIBLE
+      monthlyTariffLabel.text =
+        "Precio sugerido: ${CurrencyFormatter.formatCurrency(expected, selectedCurrency)}"
+    } else {
+      monthlyTariffLabel.visibility = View.GONE
+    }
   }
 
   private fun hasMemberCustomTariff(
@@ -143,98 +170,145 @@ class PaymentFormActivity : AppCompatActivity() {
   ): Double = member?.id?.let { memberTariffs[it]?.monthlyTariffFor(currency) }
     ?: paymentSetting.monthlyTariffFor(currency)
 
+  private fun expectedTargetAmount(
+    currency: String = selectedCurrency,
+    member: Member? = selectedMember,
+    concept: Concept? = selectedConcept,
+  ): Double? {
+    val activeConcept = concept
+    return if (activeConcept?.isMonthlyFee == true) {
+      expectedMonthlyAmount(currency, member)
+    } else {
+      activeConcept?.defaultPriceFor(currency)
+    }
+  }
+
   private fun plainAmount(value: Double): String =
     value.toBigDecimal().stripTrailingZeros().toPlainString()
 
   private fun configureNavigation() {
     binding.previousButton.setOnClickListener {
-      if (currentStep > firstStep()) showStep(currentStep - 1)
+      val steps = activeSteps()
+      val idx = steps.indexOf(currentStep)
+      if (idx > 0) showStep(steps[idx - 1])
     }
     binding.nextButton.setOnClickListener {
-      if (validateStep(currentStep)) showStep(currentStep + 1)
+      if (!validateStep(currentStep)) return@setOnClickListener
+      val steps = activeSteps()
+      val idx = steps.indexOf(currentStep)
+      if (idx in 0 until steps.lastIndex) {
+        showStep(steps[idx + 1])
+      }
     }
     binding.savePaymentButton.setOnClickListener { savePayment() }
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
-        if (currentStep > firstStep()) showStep(currentStep - 1) else finish()
+        val steps = activeSteps()
+        val idx = steps.indexOf(currentStep)
+        if (idx > 0) showStep(steps[idx - 1]) else finish()
       }
     })
   }
 
   private fun showStep(step: Int) = with(binding) {
-    currentStep = step.coerceIn(firstStep(), TOTAL_STEPS)
-    stepMemberContainer.visibility = if (currentStep == 1) View.VISIBLE else View.GONE
-    stepDetailsContainer.visibility = if (currentStep == 2) View.VISIBLE else View.GONE
-    stepValidityContainer.visibility = if (currentStep == 3) View.VISIBLE else View.GONE
-    stepOptionalContainer.visibility = if (currentStep == 4) View.VISIBLE else View.GONE
-    previousButton.visibility = if (currentStep == firstStep()) View.INVISIBLE else View.VISIBLE
-    nextButton.visibility = if (currentStep == TOTAL_STEPS) View.GONE else View.VISIBLE
-    savePaymentButton.visibility = if (currentStep == TOTAL_STEPS) View.VISIBLE else View.GONE
-    val visibleStep = currentStep - firstStep() + 1
-    stepIndicator.text = getString(R.string.step_of, visibleStep, visibleStepCount())
+    val steps = activeSteps()
+    currentStep = if (step in steps) step else steps.first()
+    stepMemberContainer.visibility = if (currentStep == STEP_MEMBER) View.VISIBLE else View.GONE
+    stepDetailsContainer.visibility = if (currentStep == STEP_DETAILS) View.VISIBLE else View.GONE
+    stepValidityContainer.visibility = if (currentStep == STEP_VALIDITY) View.VISIBLE else View.GONE
+    stepOptionalContainer.visibility = if (currentStep == STEP_OPTIONAL) View.VISIBLE else View.GONE
+    refreshStepControls()
+    if (currentStep == STEP_OPTIONAL) updateReview()
+  }
+
+  private fun refreshStepControls() = with(binding) {
+    val steps = activeSteps()
+    if (currentStep !in steps) {
+      currentStep = steps.first()
+    }
+    val idx = steps.indexOf(currentStep).coerceAtLeast(0)
+    val visibleStep = idx + 1
+    val totalVisible = steps.size
+    previousButton.visibility = if (idx == 0) View.INVISIBLE else View.VISIBLE
+    nextButton.visibility = if (idx == steps.lastIndex) View.GONE else View.VISIBLE
+    savePaymentButton.visibility = if (idx == steps.lastIndex) View.VISIBLE else View.GONE
+    stepProgress.max = totalVisible
+    stepIndicator.text = getString(R.string.step_of, visibleStep, totalVisible)
     stepProgress.setProgressCompat(visibleStep, true)
-    if (currentStep == TOTAL_STEPS) updateReview()
   }
 
   private fun validateStep(step: Int): Boolean = when (step) {
-    1 -> {
+    STEP_MEMBER -> {
       val valid = selectedMember != null
       binding.memberSearchLayout.error = if (valid) null else getString(R.string.select_member_error)
       if (!valid) binding.membersList.scrollToPosition(0)
       valid
     }
-    2 -> {
+    STEP_DETAILS -> {
+      val conceptValid = selectedConcept != null
       val amount = parseAmount()
       val dateValid = runCatching {
         LocalDate.parse(binding.paidOnInput.text?.toString().orEmpty())
       }.isSuccess
+      binding.typeLayout.error = if (conceptValid) null else "Selecciona un tipo de pago."
       binding.amountLayout.error = if (amount == null || amount <= 0) {
         getString(R.string.amount_error)
       } else null
       binding.paidOnLayout.error = if (dateValid) null else getString(R.string.date_error)
-      amount != null && amount > 0 && dateValid
+      conceptValid && amount != null && amount > 0 && dateValid
     }
-    3 -> {
-      val from = runCatching {
-        LocalDate.parse(binding.validFromInput.text?.toString().orEmpty())
-      }.getOrNull()
-      val until = runCatching {
-        LocalDate.parse(binding.validUntilInput.text?.toString().orEmpty())
-      }.getOrNull()
-      binding.validFromLayout.error = if (from == null) getString(R.string.valid_from_error) else null
-      binding.validUntilLayout.error = when {
-        until == null -> getString(R.string.valid_until_error)
-        from != null && until.isBefore(from) -> getString(R.string.validity_order_error)
-        else -> null
+    STEP_VALIDITY -> {
+      if (!isMonthlyFeeSelected()) {
+        true
+      } else {
+        val from = runCatching {
+          LocalDate.parse(binding.validFromInput.text?.toString().orEmpty())
+        }.getOrNull()
+        val until = runCatching {
+          LocalDate.parse(binding.validUntilInput.text?.toString().orEmpty())
+        }.getOrNull()
+        binding.validFromLayout.error = if (from == null) getString(R.string.valid_from_error) else null
+        binding.validUntilLayout.error = when {
+          until == null -> getString(R.string.valid_until_error)
+          from != null && until.isBefore(from) -> getString(R.string.validity_order_error)
+          else -> null
+        }
+        from != null && until != null && !until.isBefore(from)
       }
-      from != null && until != null && !until.isBefore(from)
     }
     else -> true
   }
 
   private fun savePayment() {
-    if (!validateStep(3)) {
-      showStep(3)
+    if (!validateStep(STEP_DETAILS)) {
+      showStep(STEP_DETAILS)
+      return
+    }
+    val requiresValidity = isMonthlyFeeSelected()
+    if (requiresValidity && !validateStep(STEP_VALIDITY)) {
+      showStep(STEP_VALIDITY)
       return
     }
     viewModel.save(
       paymentId = paymentId,
       memberId = selectedMember?.id,
+      conceptId = selectedConcept?.id,
+      requiresValidity = requiresValidity,
       amountText = binding.amountInput.text?.toString().orEmpty(),
       pendingAmount = computePendingAmount(),
       currency = selectedCurrency,
       paidOn = binding.paidOnInput.text?.toString().orEmpty(),
-      paymentType = selectedPaymentTypeValue(),
+      paymentType = if (requiresValidity) "monthly_fee" else "concept",
       paymentMethod = selectedMethodValue(),
-      validFrom = binding.validFromInput.text?.toString().orEmpty(),
-      validUntil = binding.validUntilInput.text?.toString().orEmpty(),
+      validFrom = if (requiresValidity) binding.validFromInput.text?.toString().orEmpty() else null,
+      validUntil = if (requiresValidity) binding.validUntilInput.text?.toString().orEmpty() else null,
       reference = binding.referenceInput.text?.toString().orEmpty(),
       notes = binding.notesInput.text?.toString().orEmpty(),
     )
   }
 
   private fun selectMember(member: Member) {
-    val previousExpected = expectedMonthlyAmount(selectedCurrency, selectedMember)
+    val previousExpected = expectedTargetAmount(selectedCurrency, selectedMember)
     val globalExpected = paymentSetting.monthlyTariffFor(selectedCurrency)
     val currentVal = parseAmount()
     selectedMember = member
@@ -244,8 +318,80 @@ class PaymentFormActivity : AppCompatActivity() {
     binding.detailsMemberLabel.text = member.fullName
     binding.memberSearchLayout.error = null
     applyCurrencyUi()
-    if (paymentId == null && (currentVal == null || currentVal == previousExpected || currentVal == globalExpected)) {
-      binding.amountInput.setText(plainAmount(expectedMonthlyAmount()))
+    val newExpected = expectedTargetAmount()
+    if (
+      paymentId == null &&
+      isMonthlyFeeSelected() &&
+      newExpected != null &&
+      (currentVal == null || currentVal == previousExpected || currentVal == globalExpected)
+    ) {
+      binding.amountInput.setText(plainAmount(newExpected))
+    }
+    updatePartialPaymentBanner()
+  }
+
+  private fun bindConceptsDropdown(concepts: List<Concept>) {
+    val filtered = concepts.filter { it.isActive || it.id == initialConceptId }
+    if (filtered == availableConcepts && initialConceptApplied) return
+    availableConcepts = filtered
+
+    val adapter = ArrayAdapter(
+      this,
+      android.R.layout.simple_dropdown_item_1line,
+      availableConcepts.map { it.name },
+    )
+    binding.typeInput.setAdapter(adapter)
+
+    if (!initialConceptApplied && availableConcepts.isNotEmpty()) {
+      initialConceptApplied = true
+      val resolved = when {
+        !initialConceptId.isNullOrBlank() ->
+          availableConcepts.firstOrNull { it.id == initialConceptId }
+        initialPaymentType == "enrollment" ->
+          availableConcepts.firstOrNull { it.isEnrollment }
+        initialPaymentType != null && initialPaymentType != "monthly_fee" ->
+          availableConcepts.firstOrNull { !it.isMonthlyFee }
+        else ->
+          availableConcepts.firstOrNull { it.isMonthlyFee }
+      } ?: availableConcepts.first()
+
+      selectedConcept = resolved
+      binding.typeInput.setText(resolved.name, false)
+      applyCurrencyUi()
+      refreshStepControls()
+    } else if (selectedConcept != null) {
+      val updatedMatch = availableConcepts.firstOrNull { it.id == selectedConcept?.id }
+        ?: availableConcepts.firstOrNull {
+          (selectedConcept?.isMonthlyFee == true && it.isMonthlyFee) ||
+            (selectedConcept?.isEnrollment == true && it.isEnrollment)
+        }
+      if (updatedMatch != null) {
+        selectedConcept = updatedMatch
+        binding.typeInput.setText(updatedMatch.name, false)
+      }
+    }
+
+    binding.typeInput.setOnItemClickListener { _, _, position, _ ->
+      val chosen = availableConcepts.getOrNull(position) ?: return@setOnItemClickListener
+      onConceptSelected(chosen)
+    }
+  }
+
+  private fun onConceptSelected(chosen: Concept) {
+    val previousExpected = expectedTargetAmount()
+    val currentVal = parseAmount()
+    selectedConcept = chosen
+    binding.typeLayout.error = null
+    applyCurrencyUi()
+    refreshStepControls()
+
+    if (paymentId == null) {
+      val newExpected = expectedTargetAmount()
+      if (newExpected != null && (currentVal == null || currentVal == previousExpected)) {
+        binding.amountInput.setText(plainAmount(newExpected))
+      } else if (newExpected == null && previousExpected != null && currentVal == previousExpected) {
+        binding.amountInput.setText("")
+      }
     }
     updatePartialPaymentBanner()
   }
@@ -277,13 +423,14 @@ class PaymentFormActivity : AppCompatActivity() {
     validFromInput.setText(defaultStart)
     validUntilInput.setText(
       intent.getStringExtra(EXTRA_VALID_UNTIL)
-        ?: LocalDate.parse(defaultStart).plusMonths(1).toString(),
+        ?: runCatching { LocalDate.parse(defaultStart).plusMonths(1).toString() }
+          .getOrDefault(LocalDate.now().plusMonths(1).toString()),
     )
     referenceInput.setText(intent.getStringExtra(EXTRA_REFERENCE).orEmpty())
     notesInput.setText(intent.getStringExtra(EXTRA_NOTES).orEmpty())
   }
 
-  private fun configureDropdowns() {
+  private fun configureMethodDropdown() {
     binding.methodInput.setAdapter(
       ArrayAdapter(
         this,
@@ -293,17 +440,6 @@ class PaymentFormActivity : AppCompatActivity() {
     )
     binding.methodInput.setText(
       paymentMethodLabel(intent.getStringExtra(EXTRA_METHOD) ?: "cash"),
-      false,
-    )
-    binding.typeInput.setAdapter(
-      ArrayAdapter(
-        this,
-        android.R.layout.simple_dropdown_item_1line,
-        PAYMENT_TYPE_VALUES.map(::paymentTypeLabel),
-      ),
-    )
-    binding.typeInput.setText(
-      paymentTypeLabel(intent.getStringExtra(EXTRA_PAYMENT_TYPE) ?: "monthly_fee"),
       false,
     )
   }
@@ -337,9 +473,14 @@ class PaymentFormActivity : AppCompatActivity() {
   private fun render(state: PaymentFormUiState) = with(binding) {
     progressIndicator.visibility = if (state.isLoading || state.isSaving) View.VISIBLE else View.GONE
     membersLoaded = !state.isLoading
-    val previousExpected = expectedMonthlyAmount()
+    val previousExpected = expectedTargetAmount()
     paymentSetting = state.paymentSetting
     memberTariffs = state.memberTariffs
+
+    if (state.concepts.isNotEmpty()) {
+      bindConceptsDropdown(state.concepts)
+    }
+
     if (state.members != allMembers) {
       allMembers = state.members
       if (selectedMember == null && lockedMemberId != null) {
@@ -348,18 +489,21 @@ class PaymentFormActivity : AppCompatActivity() {
     }
     applyCurrencyUi()
     val currentAmount = parseAmount()
+    val newExpected = expectedTargetAmount()
     if (
       !state.isLoading &&
       paymentId == null &&
+      newExpected != null &&
       (!defaultAmountApplied || currentAmount == null || currentAmount == previousExpected)
     ) {
       defaultAmountApplied = true
-      amountInput.setText(plainAmount(expectedMonthlyAmount()))
+      amountInput.setText(plainAmount(newExpected))
+    } else if (!state.isLoading) {
+      defaultAmountApplied = true
     }
     updatePartialPaymentBanner()
     filterMembers(memberSearchInput.text?.toString().orEmpty())
 
-    // La selección bloqueada debe resolverse antes de calcular el estado de navegación.
     val memberReady = state.members.isNotEmpty() &&
       (lockedMemberId == null || selectedMember != null)
     nextButton.isEnabled = !state.isLoading && !state.isSaving && memberReady
@@ -367,6 +511,7 @@ class PaymentFormActivity : AppCompatActivity() {
     previousButton.isEnabled = !state.isSaving
     cancelButton.isEnabled = !state.isSaving
 
+    typeLayout.error = state.conceptError
     amountLayout.error = state.amountError
     paidOnLayout.error = state.dateError
     validFromLayout.error = state.validFromError
@@ -404,45 +549,59 @@ class PaymentFormActivity : AppCompatActivity() {
       .show()
   }
 
-  private fun currentReceiptData() = PaymentReceiptData(
-    memberName = selectedMember?.fullName.orEmpty(),
-    amount = requireNotNull(parseAmount()),
-    pendingAmount = computePendingAmount(),
-    currency = selectedCurrency,
-    paidOn = binding.paidOnInput.text?.toString().orEmpty(),
-    paymentType = paymentTypeLabel(selectedPaymentTypeValue()),
-    paymentMethod = paymentMethodLabel(selectedMethodValue()),
-    validFrom = binding.validFromInput.text?.toString().orEmpty(),
-    validUntil = binding.validUntilInput.text?.toString().orEmpty(),
-    reference = binding.referenceInput.text?.toString()?.trim()?.ifBlank { null },
-    receiptNumber = savedPaymentId,
-    memberDocument = selectedMember?.documentNumber,
-  )
+  private fun currentReceiptData(): PaymentReceiptData {
+    val requiresValidity = isMonthlyFeeSelected()
+    return PaymentReceiptData(
+      memberName = selectedMember?.fullName.orEmpty(),
+      amount = requireNotNull(parseAmount()),
+      pendingAmount = computePendingAmount(),
+      currency = selectedCurrency,
+      paidOn = binding.paidOnInput.text?.toString().orEmpty(),
+      paymentType = selectedConceptLabel(),
+      paymentMethod = paymentMethodLabel(selectedMethodValue()),
+      validFrom = if (requiresValidity) binding.validFromInput.text?.toString().orEmpty() else null,
+      validUntil = if (requiresValidity) binding.validUntilInput.text?.toString().orEmpty() else null,
+      reference = binding.referenceInput.text?.toString()?.trim()?.ifBlank { null },
+      receiptNumber = savedPaymentId,
+      memberDocument = selectedMember?.documentNumber,
+      isConceptSale = false,
+    )
+  }
 
   private fun updateReview() {
     val amountVal = parseAmount()
     val pendingVal = computePendingAmount()
-    val expected = expectedMonthlyAmount()
+    val expected = expectedTargetAmount()
     val amountStr = amountVal?.let { CurrencyFormatter.formatCurrency(it, selectedCurrency) }
       ?: binding.amountInput.text.toString()
-    val summaryAmountLine = if (pendingVal > 0.0) {
+    val summaryAmountLine = if (pendingVal > 0.0 && expected != null) {
       "$amountStr (Abono parcial · Saldo pendiente: ${CurrencyFormatter.formatCurrency(pendingVal, selectedCurrency)} de ${CurrencyFormatter.formatCurrency(expected, selectedCurrency)})"
     } else {
       amountStr
     }
-    binding.reviewSummary.text = getString(
-      R.string.payment_review,
-      selectedMember?.fullName.orEmpty(),
-      summaryAmountLine,
-      paymentTypeLabel(selectedPaymentTypeValue()),
-      binding.validFromInput.text?.toString().orEmpty(),
-      binding.validUntilInput.text?.toString().orEmpty(),
-    )
+    binding.reviewSummary.text = if (isMonthlyFeeSelected()) {
+      getString(
+        R.string.payment_review,
+        selectedMember?.fullName.orEmpty(),
+        summaryAmountLine,
+        selectedConceptLabel(),
+        binding.validFromInput.text?.toString().orEmpty(),
+        binding.validUntilInput.text?.toString().orEmpty(),
+      )
+    } else {
+      getString(
+        R.string.payment_review_no_validity,
+        selectedMember?.fullName.orEmpty(),
+        summaryAmountLine,
+        selectedConceptLabel(),
+        binding.paidOnInput.text?.toString().orEmpty(),
+      )
+    }
   }
 
   private fun computePendingAmount(): Double {
     val amount = parseAmount() ?: return 0.0
-    val expected = expectedMonthlyAmount()
+    val expected = expectedTargetAmount() ?: return 0.0
     return if (amount > 0.0 && amount < expected) {
       (expected - amount).coerceAtLeast(0.0)
     } else {
@@ -456,22 +615,30 @@ class PaymentFormActivity : AppCompatActivity() {
       binding.partialPaymentBanner.visibility = View.GONE
       return
     }
-    val expected = expectedMonthlyAmount()
+    val expected = expectedTargetAmount()
     val pending = computePendingAmount()
     binding.partialPaymentBanner.visibility = View.VISIBLE
-    if (pending > 0.0) {
+    if (pending > 0.0 && expected != null) {
+      val valueLabel = if (isMonthlyFeeSelected()) "Valor mensual" else "Valor del concepto"
       binding.partialPaymentBanner.setTextColor(getColor(R.color.status_upcoming_text))
       binding.partialPaymentBanner.text =
         "⚠️ Abono parcial detectado automáticamente\n" +
-          "Valor mensual: ${CurrencyFormatter.formatCurrency(expected, selectedCurrency)} · " +
+          "$valueLabel: ${CurrencyFormatter.formatCurrency(expected, selectedCurrency)} · " +
           "Abono hoy: ${CurrencyFormatter.formatCurrency(amount, selectedCurrency)} · " +
           "Saldo pendiente: ${CurrencyFormatter.formatCurrency(pending, selectedCurrency)}"
     } else {
+      val displayTotal = expected ?: amount
+      val label = if (isMonthlyFeeSelected()) "Pago mensual completo" else "Pago completo"
       binding.partialPaymentBanner.setTextColor(getColor(R.color.status_current_text))
       binding.partialPaymentBanner.text =
-        "✅ Pago mensual completo (${CurrencyFormatter.formatCurrency(expected, selectedCurrency)})"
+        "✅ $label (${CurrencyFormatter.formatCurrency(displayTotal, selectedCurrency)})"
     }
   }
+
+  private fun selectedConceptLabel(): String =
+    selectedConcept?.name
+      ?: binding.typeInput.text?.toString()?.takeIf { it.isNotBlank() }
+      .orEmpty()
 
   private fun parseAmount(): Double? =
     binding.amountInput.text?.toString()?.trim()?.replace(',', '.')?.toDoubleOrNull()
@@ -492,11 +659,6 @@ class PaymentFormActivity : AppCompatActivity() {
     return METHOD_VALUES.firstOrNull { paymentMethodLabel(it) == label } ?: "other"
   }
 
-  private fun selectedPaymentTypeValue(): String {
-    val label = binding.typeInput.text?.toString().orEmpty()
-    return PAYMENT_TYPE_VALUES.firstOrNull { paymentTypeLabel(it) == label } ?: "other"
-  }
-
   private fun paymentMethodLabel(method: String): String = when (method) {
     "cash" -> getString(R.string.method_cash)
     "card" -> getString(R.string.method_card)
@@ -505,21 +667,10 @@ class PaymentFormActivity : AppCompatActivity() {
     else -> getString(R.string.method_other)
   }
 
-  private fun paymentTypeLabel(type: String): String = when (type) {
-    "monthly_fee" -> getString(R.string.type_monthly_fee)
-    "enrollment" -> getString(R.string.type_enrollment)
-    "class_package" -> getString(R.string.type_class_package)
-    "personal_training" -> getString(R.string.type_personal_training)
-    else -> getString(R.string.type_other)
-  }
-
-  private fun firstStep(): Int = if (lockedMemberId == null) 1 else 2
-
-  private fun visibleStepCount(): Int = TOTAL_STEPS - firstStep() + 1
-
   companion object {
     const val EXTRA_PAYMENT_ID = "payment_id"
     const val EXTRA_MEMBER_ID = "member_id"
+    const val EXTRA_CONCEPT_ID = "concept_id"
     const val EXTRA_AMOUNT = "amount"
     const val EXTRA_CURRENCY = "currency"
     const val EXTRA_PAID_ON = "paid_on"
@@ -529,9 +680,10 @@ class PaymentFormActivity : AppCompatActivity() {
     const val EXTRA_VALID_UNTIL = "valid_until"
     const val EXTRA_REFERENCE = "reference"
     const val EXTRA_NOTES = "notes"
-    private const val TOTAL_STEPS = 4
+    private const val STEP_MEMBER = 1
+    private const val STEP_DETAILS = 2
+    private const val STEP_VALIDITY = 3
+    private const val STEP_OPTIONAL = 4
     private val METHOD_VALUES = listOf("cash", "card", "transfer", "online", "other")
-    private val PAYMENT_TYPE_VALUES =
-      listOf("monthly_fee", "enrollment", "class_package", "personal_training", "other")
   }
 }

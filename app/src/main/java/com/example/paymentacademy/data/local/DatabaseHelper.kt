@@ -24,16 +24,23 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
                 notes TEXT,
                 created_at TEXT,
                 updated_at TEXT,
+                is_generic INTEGER DEFAULT 0,
                 sync_pending INTEGER DEFAULT 0,
                 is_deleted INTEGER DEFAULT 0
             )
         """)
-        
+
+        createConceptsTable(db)
+
         db.execSQL("""
             CREATE TABLE payments (
                 id TEXT PRIMARY KEY,
                 organization_id TEXT,
                 member_id TEXT,
+                concept_id TEXT,
+                quantity INTEGER DEFAULT 1,
+                unit_price REAL,
+                customer_name TEXT,
                 amount REAL,
                 pending_amount REAL DEFAULT 0,
                 currency TEXT DEFAULT 'NIO',
@@ -78,12 +85,37 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
             }
             createMemberConfigurationTable(db)
         }
+        if (oldVersion < 6) {
+            runCatching {
+                db.execSQL("ALTER TABLE members ADD COLUMN is_generic INTEGER DEFAULT 0")
+            }
+            createConceptsTable(db)
+            runCatching {
+                db.execSQL("ALTER TABLE payments ADD COLUMN concept_id TEXT")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE payments ADD COLUMN quantity INTEGER DEFAULT 1")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE payments ADD COLUMN unit_price REAL")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE payments ADD COLUMN customer_name TEXT")
+            }
+            createOrganizationIndexes(db)
+        }
+        if (oldVersion < 7) {
+            runCatching {
+                db.execSQL("ALTER TABLE concepts ADD COLUMN system_code TEXT")
+            }
+        }
     }
 
     fun clearAllData() {
         writableDatabase.beginTransaction()
         try {
             writableDatabase.delete("payments", null, null)
+            writableDatabase.delete("concepts", null, null)
             writableDatabase.delete("members", null, null)
             writableDatabase.delete("app_configuration", null, null)
             writableDatabase.delete("member_configuration", null, null)
@@ -91,6 +123,25 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
         } finally {
             writableDatabase.endTransaction()
         }
+    }
+
+    private fun createConceptsTable(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS concepts (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT,
+                name TEXT,
+                kind TEXT DEFAULT 'service',
+                system_code TEXT,
+                default_price_nio REAL,
+                default_price_usd REAL,
+                is_active INTEGER DEFAULT 1,
+                created_at TEXT,
+                updated_at TEXT,
+                sync_pending INTEGER DEFAULT 0,
+                is_deleted INTEGER DEFAULT 0
+            )
+        """)
     }
 
     private fun createAppConfigurationTable(db: SQLiteDatabase) {
@@ -126,9 +177,20 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
             "CREATE INDEX IF NOT EXISTS payments_organization_member_idx " +
                 "ON payments(organization_id, member_id)",
         )
+        runCatching {
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS concepts_organization_idx ON concepts(organization_id)",
+            )
+        }
+        runCatching {
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS payments_organization_concept_idx " +
+                    "ON payments(organization_id, concept_id)",
+            )
+        }
     }
 
     private companion object {
-        const val DATABASE_VERSION = 5
+        const val DATABASE_VERSION = 7
     }
 }

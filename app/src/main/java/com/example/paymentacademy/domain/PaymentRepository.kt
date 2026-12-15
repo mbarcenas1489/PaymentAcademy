@@ -5,14 +5,15 @@ import com.example.paymentacademy.data.model.PaymentSummary
 
 data class PaymentDraft(
   val memberId: String,
+  val conceptId: String? = null,
   val amount: Double,
   val pendingAmount: Double = 0.0,
   val currency: String = "NIO",
   val paidOn: String,
   val paymentType: String,
   val paymentMethod: String,
-  val validFrom: String,
-  val validUntil: String,
+  val validFrom: String? = null,
+  val validUntil: String? = null,
   val reference: String?,
   val notes: String?,
 )
@@ -40,12 +41,28 @@ data class PaymentSetting(
     }
 }
 
+data class ConceptSaleDraft(
+  val memberId: String,
+  val conceptId: String,
+  val quantity: Int,
+  val unitPrice: Double,
+  val amountPaid: Double,
+  val pendingAmount: Double,
+  val currency: String = "NIO",
+  val paidOn: String,
+  val paymentMethod: String,
+  val customerName: String? = null,
+  val reference: String? = null,
+  val notes: String? = null,
+)
+
 data class PendingSyncSummary(
   val memberCount: Int = 0,
   val paymentCount: Int = 0,
+  val conceptCount: Int = 0,
 ) {
   val totalCount: Int
-    get() = memberCount + paymentCount
+    get() = memberCount + paymentCount + conceptCount
 
   val hasPendingChanges: Boolean
     get() = totalCount > 0
@@ -58,6 +75,9 @@ enum class OrganizationRole(val remoteValue: String) {
   ;
 
   val canManagePayments: Boolean
+    get() = this == OWNER || this == ADMIN
+
+  val canManageConcepts: Boolean
     get() = this == OWNER || this == ADMIN
 
   companion object {
@@ -101,12 +121,18 @@ interface PaymentRepository {
     toDate: String? = null,
     memberId: String? = null,
     resultLimit: Long? = null,
+    onlyConceptSales: Boolean = false,
+    conceptId: String? = null,
   ): List<PaymentSummary>
   suspend fun getRecentPayments(): List<PaymentSummary> = getPayments(resultLimit = 100)
   suspend fun getMemberPaymentSummaries(): List<MemberPaymentSummary>
   suspend fun getPaymentSetting(): PaymentSetting
   suspend fun createPayment(payment: PaymentDraft): String
   suspend fun updatePayment(paymentId: String, payment: PaymentDraft)
+  suspend fun createConceptSale(sale: ConceptSaleDraft): String =
+    throw UnsupportedOperationException()
+  suspend fun updateConceptSale(paymentId: String, sale: ConceptSaleDraft): Unit =
+    throw UnsupportedOperationException()
   suspend fun registerInstallment(payment: PaymentSummary, installment: InstallmentDraft): PaymentSummary
   suspend fun deletePayment(paymentId: String)
 }

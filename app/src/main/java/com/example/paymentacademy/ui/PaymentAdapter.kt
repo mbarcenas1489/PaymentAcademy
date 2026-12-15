@@ -42,32 +42,35 @@ class PaymentAdapter(
     fun bind(payment: PaymentSummary) = with(binding) {
       val context = root.context
       val currency = CurrencyFormatter.normalizeCurrency(payment.currency)
-      
-      // Handle Month Header
-      val currentMonth = parseDate(payment.paidOn)?.format(DateTimeFormatter.ofPattern("MMMM yyyy", locale))?.replaceFirstChar { it.titlecase() } ?: ""
-      val showHeader = if (bindingAdapterPosition == 0) {
-          true
-      } else {
-          val previousPayment = getItem(bindingAdapterPosition - 1)
-          val previousMonth = parseDate(previousPayment.paidOn)?.format(DateTimeFormatter.ofPattern("MMMM yyyy", locale))?.replaceFirstChar { it.titlecase() } ?: ""
-          currentMonth != previousMonth
-      }
-      
-      if (showHeader && currentMonth.isNotEmpty()) {
-          monthHeader.visibility = View.VISIBLE
-          monthHeader.text = currentMonth
-      } else {
-          monthHeader.visibility = View.GONE
-      }
-      
-      val from = parseDate(payment.validFrom ?: payment.paidOn)
-      val until = parseDate(payment.validUntil ?: payment.paidOn)
 
-      memberName.text = payment.memberName
+      val currentMonth = parseDate(payment.paidOn)
+        ?.format(DateTimeFormatter.ofPattern("MMMM yyyy", locale))
+        ?.replaceFirstChar { it.titlecase() } ?: ""
+      val showHeader = if (bindingAdapterPosition == 0) {
+        true
+      } else {
+        val previousPayment = getItem(bindingAdapterPosition - 1)
+        val previousMonth = parseDate(previousPayment.paidOn)
+          ?.format(DateTimeFormatter.ofPattern("MMMM yyyy", locale))
+          ?.replaceFirstChar { it.titlecase() } ?: ""
+        currentMonth != previousMonth
+      }
+
+      if (showHeader && currentMonth.isNotEmpty()) {
+        monthHeader.visibility = View.VISIBLE
+        monthHeader.text = currentMonth
+      } else {
+        monthHeader.visibility = View.GONE
+      }
+
+      memberName.text = payment.displayCustomerName
       paymentAmount.text = CurrencyFormatter.formatCurrency(payment.amount, currency)
+
+      val conceptTitle = payment.conceptName?.takeIf { it.isNotBlank() }
+        ?: paymentTypeLabel(payment.paymentType, context)
       paymentMeta.text = context.getString(
         R.string.payment_meta,
-        paymentTypeLabel(payment.paymentType, context),
+        conceptTitle,
         paymentMethodLabel(payment.paymentMethod, context),
       )
 
@@ -89,21 +92,41 @@ class PaymentAdapter(
         installmentButton.visibility = View.GONE
       }
 
-      paymentPeriod.text = formatPeriod(from, until, payment)
+      if (!payment.hasValidity) {
+        if (payment.isMultiItemOrGenericSale) {
+          val qty = payment.quantity.coerceAtLeast(1)
+          val unit = payment.unitPrice ?: ((payment.amount + payment.pendingAmount) / qty)
+          paymentPeriod.text = context.getString(
+            R.string.concept_sale_qty_detail,
+            conceptTitle,
+            qty,
+            CurrencyFormatter.formatCurrency(unit, currency),
+          )
+        } else {
+          paymentPeriod.text = context.getString(R.string.payment_without_validity)
+        }
+        bindConceptSaleStatus(hasPending = payment.pendingAmount > 0.0)
+      } else {
+        val from = parseDate(payment.validFrom ?: payment.paidOn)
+        val until = parseDate(payment.validUntil ?: payment.paidOn)
+        paymentPeriod.text = formatPeriod(from, until, payment)
+        bindStatus(paymentStatus(from, until))
+      }
+
       paymentPaidOn.text = context.getString(
         R.string.payment_paid_on,
         parseDate(payment.paidOn)?.format(fullDate) ?: payment.paidOn,
       )
-      
+
       if (payment.isSyncPending) {
-          iconSyncStatus.setImageResource(R.drawable.ic_cloud_upload)
-          iconSyncStatus.imageTintList = android.content.res.ColorStateList.valueOf(context.getColor(R.color.status_expired_text))
+        iconSyncStatus.setImageResource(R.drawable.ic_cloud_upload)
+        iconSyncStatus.imageTintList =
+          android.content.res.ColorStateList.valueOf(context.getColor(R.color.status_expired_text))
       } else {
-          iconSyncStatus.setImageResource(R.drawable.ic_cloud_done)
-          iconSyncStatus.imageTintList = android.content.res.ColorStateList.valueOf(context.getColor(R.color.status_current_text))
+        iconSyncStatus.setImageResource(R.drawable.ic_cloud_done)
+        iconSyncStatus.imageTintList =
+          android.content.res.ColorStateList.valueOf(context.getColor(R.color.status_current_text))
       }
-      
-      bindStatus(paymentStatus(from, until))
 
       paymentCard.setOnClickListener {
         if (canManagePayments()) onEdit(payment)
@@ -127,6 +150,27 @@ class PaymentAdapter(
           }
         }.show()
       }
+    }
+
+    private fun bindConceptSaleStatus(hasPending: Boolean) = with(binding) {
+      val (label, containerColor, textColor) = if (hasPending) {
+        Triple(
+          R.string.payment_status_partial,
+          R.color.status_upcoming_container,
+          R.color.status_upcoming_text,
+        )
+      } else {
+        Triple(
+          R.string.payment_status_paid,
+          R.color.status_current_container,
+          R.color.status_current_text,
+        )
+      }
+      paymentStatus.setText(label)
+      paymentStatus.setTextColor(ContextCompat.getColor(root.context, textColor))
+      statusContainer.setCardBackgroundColor(ContextCompat.getColor(root.context, containerColor))
+      paymentCard.strokeColor = ContextCompat.getColor(root.context, R.color.card_stroke)
+      paymentCard.strokeWidth = root.resources.getDimensionPixelSize(R.dimen.payment_card_stroke)
     }
 
     private fun bindStatus(status: PaymentStatus) = with(binding) {
@@ -189,6 +233,7 @@ class PaymentAdapter(
       "enrollment" -> R.string.type_enrollment
       "class_package" -> R.string.type_class_package
       "personal_training" -> R.string.type_personal_training
+      "concept" -> R.string.type_concept
       else -> R.string.type_other
     },
   )

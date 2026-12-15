@@ -111,10 +111,31 @@ class PaymentsActivity : AppCompatActivity() {
   }
 
   private fun openPaymentForm(payment: PaymentSummary? = null) {
+    if (payment != null && payment.isMultiItemOrGenericSale) {
+      val saleIntent = Intent(this, ConceptSaleFormActivity::class.java).apply {
+        putExtra(ConceptSaleFormActivity.EXTRA_PAYMENT_ID, payment.id)
+        putExtra(ConceptSaleFormActivity.EXTRA_MEMBER_ID, payment.memberId)
+        putExtra(ConceptSaleFormActivity.EXTRA_IS_GENERIC_MEMBER, payment.isGenericMember)
+        putExtra(ConceptSaleFormActivity.EXTRA_CUSTOMER_NAME, payment.customerName)
+        putExtra(ConceptSaleFormActivity.EXTRA_CONCEPT_ID, payment.conceptId)
+        putExtra(ConceptSaleFormActivity.EXTRA_QUANTITY, payment.quantity)
+        payment.unitPrice?.let { putExtra(ConceptSaleFormActivity.EXTRA_UNIT_PRICE, it) }
+        putExtra(ConceptSaleFormActivity.EXTRA_AMOUNT_PAID, payment.amount)
+        putExtra(ConceptSaleFormActivity.EXTRA_PENDING_AMOUNT, payment.pendingAmount)
+        putExtra(ConceptSaleFormActivity.EXTRA_CURRENCY, payment.currency)
+        putExtra(ConceptSaleFormActivity.EXTRA_PAID_ON, payment.paidOn)
+        putExtra(ConceptSaleFormActivity.EXTRA_METHOD, payment.paymentMethod)
+        putExtra(ConceptSaleFormActivity.EXTRA_REFERENCE, payment.reference)
+        putExtra(ConceptSaleFormActivity.EXTRA_NOTES, payment.notes)
+      }
+      paymentForm.launch(saleIntent)
+      return
+    }
     val intent = Intent(this, PaymentFormActivity::class.java)
     intent.putExtra(PaymentFormActivity.EXTRA_MEMBER_ID, payment?.memberId ?: memberId)
     payment?.let {
       intent.putExtra(PaymentFormActivity.EXTRA_PAYMENT_ID, it.id)
+      intent.putExtra(PaymentFormActivity.EXTRA_CONCEPT_ID, it.conceptId)
       intent.putExtra(PaymentFormActivity.EXTRA_AMOUNT, it.amount)
       intent.putExtra(PaymentFormActivity.EXTRA_CURRENCY, it.currency)
       intent.putExtra(PaymentFormActivity.EXTRA_PAID_ON, it.paidOn)

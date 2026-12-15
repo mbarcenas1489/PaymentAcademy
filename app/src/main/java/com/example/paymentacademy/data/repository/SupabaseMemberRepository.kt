@@ -23,17 +23,18 @@ import java.time.LocalDate
 import java.util.UUID
 
 @Serializable
-private data class UpsertMemberRecord(
+internal data class UpsertMemberRecord(
   val id: String,
   @SerialName("organization_id") val organizationId: String,
   @SerialName("full_name") val fullName: String,
-  @SerialName("document_number") val documentNumber: String? = null,
-  val email: String? = null,
-  val phone: String? = null,
-  val status: String = "active",
-  val notes: String? = null,
-  @SerialName("updated_at") val updatedAt: String? = null,
-  @SerialName("IsDelete") val isDelete: Boolean = false,
+  @SerialName("document_number") val documentNumber: String?,
+  val email: String?,
+  val phone: String?,
+  val status: String,
+  val notes: String?,
+  @SerialName("updated_at") val updatedAt: String?,
+  @SerialName("is_generic") val isGeneric: Boolean,
+  @SerialName("IsDelete") val isDelete: Boolean,
 )
 
 @Serializable
@@ -65,10 +66,83 @@ class SupabaseMemberRepository(
 
   override suspend fun getMembers(): List<Member> = withContext(Dispatchers.IO) {
     val organizationId = organizationScope.activeOrganizationId()
-    // Sincronizar de fondo usando WorkManager para NO bloquear la pantalla
     com.example.paymentacademy.worker.SyncWorker.schedule(context)
 
     return@withContext getLocalMembers(organizationId)
+  }
+
+  override suspend fun ensureGenericMember(): Member = withContext(Dispatchers.IO) {
+    val organizationId = organizationScope.activeOrganizationId()
+    readLocalGenericMember(organizationId)?.let { return@withContext it }
+
+    // Intentar descargar desde Supabase primero para respetar el índice único por organización
+    runCatching {
+      val remoteGeneric = client.from("members")
+        .select {
+          filter {
+            eq("organization_id", organizationId)
+            eq("is_generic", true)
+          }
+        }
+        .decodeList<Member>()
+        .firstOrNull()
+      if (remoteGeneric != null) {
+        saveRemoteMemberLocally(remoteGeneric)
+        return@withContext remoteGeneric.copy(isGeneric = true, isSyncPending = false)
+      }
+    }
+
+    readLocalGenericMember(organizationId)?.let { return@withContext it }
+
+    // Si estamos sin conexión o aún no existe remotamente, crearlo localmente
+    val newId = UUID.randomUUID().toString()
+    val today = LocalDate.now().toString()
+    val values = ContentValues().apply {
+      put("id", newId)
+      put("organization_id", organizationId)
+      put("full_name", GENERIC_MEMBER_NAME)
+      put("status", "active")
+      put("joined_on", today)
+      put("notes", GENERIC_MEMBER_NOTES)
+      put("created_at", today)
+      put("updated_at", today)
+      put("is_generic", 1)
+      put("sync_pending", 1)
+      put("is_deleted", 0)
+    }
+    dbHelper.writableDatabase.insert("members", null, values)
+    runCatching { syncUp(organizationId) }
+    com.example.paymentacademy.worker.SyncWorker.schedule(context)
+    readLocalGenericMember(organizationId) ?: Member(
+      id = newId,
+      organizationId = organizationId,
+      fullName = GENERIC_MEMBER_NAME,
+      status = "active",
+      joinedOn = today,
+      notes = GENERIC_MEMBER_NOTES,
+      createdAt = today,
+      updatedAt = today,
+      isGeneric = true,
+      isSyncPending = true,
+    )
+  }
+
+  private fun readLocalGenericMember(organizationId: String): Member? {
+    dbHelper.readableDatabase.query(
+      "members",
+      null,
+      "organization_id = ? AND is_generic = 1 AND is_deleted = 0",
+      arrayOf(organizationId),
+      null,
+      null,
+      null,
+      "1",
+    ).use { cursor ->
+      if (cursor.moveToFirst()) {
+        return cursorToMember(cursor)
+      }
+    }
+    return null
   }
 
   private fun getLocalMembers(organizationId: String): List<Member> {
@@ -76,7 +150,7 @@ class SupabaseMemberRepository(
     val cursor = dbHelper.readableDatabase.query(
       "members",
       null,
-      "organization_id = ? AND is_deleted = 0",
+      "organization_id = ? AND is_deleted = 0 AND (is_generic IS NULL OR is_generic = 0)",
       arrayOf(organizationId),
       null,
       null,
@@ -86,29 +160,36 @@ class SupabaseMemberRepository(
       while (moveToNext()) {
         val isDeletedCol = getColumnIndex("is_deleted")
         val isDeleted = if (isDeletedCol >= 0 && !isNull(isDeletedCol)) getInt(isDeletedCol) == 1 else false
-        if (!isDeleted) {
-          members.add(
-            Member(
-              id = getString(getColumnIndexOrThrow("id")),
-              organizationId = getString(getColumnIndexOrThrow("organization_id")),
-              fullName = getString(getColumnIndexOrThrow("full_name")),
-              documentNumber = getString(getColumnIndexOrThrow("document_number")),
-              email = getString(getColumnIndexOrThrow("email")),
-              phone = getString(getColumnIndexOrThrow("phone")),
-              status = getString(getColumnIndexOrThrow("status")) ?: "active",
-              joinedOn = getString(getColumnIndexOrThrow("joined_on")),
-              notes = getString(getColumnIndexOrThrow("notes")),
-              createdAt = getString(getColumnIndexOrThrow("created_at")),
-              updatedAt = getString(getColumnIndexOrThrow("updated_at")),
-              isDelete = false,
-              isSyncPending = getInt(getColumnIndexOrThrow("sync_pending")) == 1,
-            ),
-          )
+        val isGenericCol = getColumnIndex("is_generic")
+        val isGeneric = if (isGenericCol >= 0 && !isNull(isGenericCol)) getInt(isGenericCol) == 1 else false
+        if (!isDeleted && !isGeneric) {
+          members.add(cursorToMember(this))
         }
       }
       close()
     }
     return members
+  }
+
+  private fun cursorToMember(cursor: android.database.Cursor): Member = with(cursor) {
+    val isGenericCol = getColumnIndex("is_generic")
+    val isGeneric = if (isGenericCol >= 0 && !isNull(isGenericCol)) getInt(isGenericCol) == 1 else false
+    Member(
+      id = getString(getColumnIndexOrThrow("id")),
+      organizationId = getString(getColumnIndexOrThrow("organization_id")),
+      fullName = getString(getColumnIndexOrThrow("full_name")),
+      documentNumber = getString(getColumnIndexOrThrow("document_number")),
+      email = getString(getColumnIndexOrThrow("email")),
+      phone = getString(getColumnIndexOrThrow("phone")),
+      status = getString(getColumnIndexOrThrow("status")) ?: "active",
+      joinedOn = getString(getColumnIndexOrThrow("joined_on")),
+      notes = getString(getColumnIndexOrThrow("notes")),
+      createdAt = getString(getColumnIndexOrThrow("created_at")),
+      updatedAt = getString(getColumnIndexOrThrow("updated_at")),
+      isGeneric = isGeneric,
+      isDelete = false,
+      isSyncPending = getInt(getColumnIndexOrThrow("sync_pending")) == 1,
+    )
   }
 
   override suspend fun createMember(member: NewMember) = withContext(Dispatchers.IO) {
@@ -129,6 +210,7 @@ class SupabaseMemberRepository(
       put("notes", member.notes)
       put("created_at", today)
       put("updated_at", today)
+      put("is_generic", 0)
       put("sync_pending", 1)
       put("is_deleted", 0)
     }
@@ -192,7 +274,7 @@ class SupabaseMemberRepository(
       db.update(
         "members",
         memberValues,
-        "id = ? AND organization_id = ?",
+        "id = ? AND organization_id = ? AND (is_generic IS NULL OR is_generic = 0)",
         arrayOf(memberId, orgId),
       )
 
@@ -249,7 +331,6 @@ class SupabaseMemberRepository(
       arrayOf(memberId),
     )
     if (updated == 0) {
-      // Ya no existe localmente, intentar eliminar directo en remoto por seguridad
       runCatching { deleteRemoteMemberTariff(memberId) }
       return@withContext
     }
@@ -296,30 +377,50 @@ class SupabaseMemberRepository(
     }
   }
 
+  private fun saveRemoteMemberLocally(member: Member, db: SQLiteDatabase = dbHelper.writableDatabase) {
+    val values = ContentValues().apply {
+      put("id", member.id)
+      put("organization_id", member.organizationId)
+      put("full_name", member.fullName)
+      put("document_number", member.documentNumber)
+      put("email", member.email)
+      put("phone", member.phone)
+      put("status", member.status)
+      put("joined_on", member.joinedOn)
+      put("notes", member.notes)
+      put("created_at", member.createdAt)
+      put("updated_at", member.updatedAt)
+      put("is_generic", if (member.isGeneric) 1 else 0)
+      put("sync_pending", 0)
+      put("is_deleted", if (member.isDelete) 1 else 0)
+    }
+    db.insertWithOnConflict("members", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+  }
+
   private suspend fun syncDown(organizationId: String) {
     val remoteMembers = client.from("members")
       .select { filter { eq("organization_id", organizationId) } }
       .decodeList<Member>()
     val db = dbHelper.writableDatabase
+    val pendingLocalIds = mutableSetOf<String>()
+    db.query(
+      "members",
+      arrayOf("id"),
+      "organization_id = ? AND sync_pending = 1",
+      arrayOf(organizationId),
+      null,
+      null,
+      null,
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        pendingLocalIds.add(cursor.getString(0))
+      }
+    }
     db.beginTransaction()
     try {
       for (member in remoteMembers) {
-        val values = ContentValues().apply {
-          put("id", member.id)
-          put("organization_id", member.organizationId)
-          put("full_name", member.fullName)
-          put("document_number", member.documentNumber)
-          put("email", member.email)
-          put("phone", member.phone)
-          put("status", member.status)
-          put("joined_on", member.joinedOn)
-          put("notes", member.notes)
-          put("created_at", member.createdAt)
-          put("updated_at", member.updatedAt)
-          put("sync_pending", 0)
-          put("is_deleted", if (member.isDelete) 1 else 0)
-        }
-        db.insertWithOnConflict("members", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        if (member.id in pendingLocalIds) continue
+        saveRemoteMemberLocally(member, db)
       }
       db.setTransactionSuccessful()
     } finally {
@@ -345,10 +446,13 @@ class SupabaseMemberRepository(
       while (moveToNext()) {
         val isDeletedCol = getColumnIndex("is_deleted")
         val isDeleted = if (isDeletedCol >= 0 && !isNull(isDeletedCol)) getInt(isDeletedCol) == 1 else false
-        pendingIds.add(getString(getColumnIndexOrThrow("id")))
+        val isGenericCol = getColumnIndex("is_generic")
+        val isGeneric = if (isGenericCol >= 0 && !isNull(isGenericCol)) getInt(isGenericCol) == 1 else false
+        val id = getString(getColumnIndexOrThrow("id"))
+        pendingIds.add(id)
         pending.add(
           UpsertMemberRecord(
-            id = getString(getColumnIndexOrThrow("id")),
+            id = id,
             organizationId = getString(getColumnIndexOrThrow("organization_id")),
             fullName = getString(getColumnIndexOrThrow("full_name")),
             documentNumber = getString(getColumnIndexOrThrow("document_number")),
@@ -357,11 +461,50 @@ class SupabaseMemberRepository(
             status = getString(getColumnIndexOrThrow("status")) ?: "active",
             notes = getString(getColumnIndexOrThrow("notes")),
             updatedAt = getString(getColumnIndexOrThrow("updated_at")),
+            isGeneric = isGeneric,
             isDelete = isDeleted,
           ),
         )
       }
       close()
+    }
+
+    // Si hay un cliente genérico creado sin conexión y ya existe uno en Supabase, reconciliar IDs
+    val pendingGeneric = pending.firstOrNull { it.isGeneric }
+    if (pendingGeneric != null) {
+      val remoteGeneric = client.from("members")
+        .select {
+          filter {
+            eq("organization_id", organizationId)
+            eq("is_generic", true)
+          }
+        }
+        .decodeList<Member>()
+        .firstOrNull()
+      if (remoteGeneric != null && remoteGeneric.id != pendingGeneric.id) {
+        val writeDb = dbHelper.writableDatabase
+        writeDb.beginTransaction()
+        try {
+          val rePoint = ContentValues().apply { put("member_id", remoteGeneric.id) }
+          writeDb.update(
+            "payments",
+            rePoint,
+            "member_id = ? AND organization_id = ?",
+            arrayOf(pendingGeneric.id, organizationId),
+          )
+          writeDb.delete(
+            "members",
+            "id = ? AND organization_id = ?",
+            arrayOf(pendingGeneric.id, organizationId),
+          )
+          saveRemoteMemberLocally(remoteGeneric, writeDb)
+          writeDb.setTransactionSuccessful()
+        } finally {
+          writeDb.endTransaction()
+        }
+        pending.removeAll { it.id == pendingGeneric.id }
+        pendingIds.remove(pendingGeneric.id)
+      }
     }
 
     if (pending.isNotEmpty()) {
@@ -386,7 +529,6 @@ class SupabaseMemberRepository(
 
   private suspend fun syncUpMemberTariffs() {
     val db = dbHelper.readableDatabase
-    // 1. Subir tarifas nuevas o editadas
     val upsertList = mutableListOf<UpsertMemberConfigurationRecord>()
     db.query(
       "member_configuration",
@@ -428,7 +570,6 @@ class SupabaseMemberRepository(
       )
     }
 
-    // 2. Eliminar tarifas restablecidas a tarifa global
     val deleteMemberIds = mutableListOf<String>()
     db.query(
       "member_configuration",
@@ -553,7 +694,6 @@ class SupabaseMemberRepository(
         db.insertWithOnConflict("member_configuration", null, values, SQLiteDatabase.CONFLICT_REPLACE)
       }
 
-      // Limpiar tarifas locales sincronizadas que ya fueron eliminadas en remoto
       val syncedCursor = db.query(
         "member_configuration",
         arrayOf("member_id"),
@@ -581,6 +721,10 @@ class SupabaseMemberRepository(
   }
 
   companion object {
+    const val GENERIC_MEMBER_NAME = "Cliente general"
+    private const val GENERIC_MEMBER_NOTES =
+      "Cliente genérico para ventas a personas que no son miembros."
+
     fun readLocalMemberTariffs(dbHelper: DatabaseHelper): Map<String, MemberTariffValue> {
       val map = mutableMapOf<String, MemberTariffValue>()
       dbHelper.readableDatabase.query(

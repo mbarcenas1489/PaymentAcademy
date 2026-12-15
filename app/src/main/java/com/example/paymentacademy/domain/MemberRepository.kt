@@ -23,6 +23,7 @@ data class UpdateMemberRequest(
 
 interface MemberRepository {
   suspend fun getMembers(): List<Member>
+  suspend fun ensureGenericMember(): Member = throw UnsupportedOperationException()
   suspend fun createMember(member: NewMember)
   suspend fun updateMember(memberId: String, data: UpdateMemberRequest) = Unit
   suspend fun deleteMember(memberId: String) = Unit

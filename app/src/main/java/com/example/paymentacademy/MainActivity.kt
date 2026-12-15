@@ -5,14 +5,17 @@ import android.app.DatePickerDialog
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -88,7 +91,21 @@ class MainActivity : AppCompatActivity() {
       view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
       insets
     }
+    ViewCompat.setOnApplyWindowInsetsListener(binding.navigationView) { view, insets ->
+      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+      if (binding.navigationView.headerCount > 0) {
+        val header = binding.navigationView.getHeaderView(0)
+        val density = resources.displayMetrics.density
+        val horizontal = (20 * density).toInt()
+        val topBase = (20 * density).toInt()
+        val bottom = (20 * density).toInt()
+        header.setPadding(horizontal, bars.top + topBase, horizontal, bottom)
+      }
+      view.setPadding(bars.left, 0, 0, bars.bottom)
+      insets
+    }
 
+    configureNavigationDrawer()
     configureLists()
     configureTabs()
     configureDateFilter()
@@ -100,10 +117,6 @@ class MainActivity : AppCompatActivity() {
       )
     }
     binding.refreshButton.setOnClickListener { viewModel.refresh() }
-    binding.membersButton.setOnClickListener {
-      startActivity(Intent(this, MembersActivity::class.java))
-    }
-    binding.logoutButton.setOnClickListener { viewModel.requestSignOut() }
     binding.syncNowButton.setOnClickListener { viewModel.synchronizeNow() }
     binding.auditSyncButton.setOnClickListener { viewModel.auditSynchronization() }
 
@@ -128,6 +141,42 @@ class MainActivity : AppCompatActivity() {
             viewModel.refreshSyncStatus()
         }
       }
+  }
+
+  private fun configureNavigationDrawer() = with(binding) {
+    val closeDrawerCallback = object : OnBackPressedCallback(false) {
+      override fun handleOnBackPressed() {
+        drawerLayout.closeDrawer(GravityCompat.START)
+      }
+    }
+    onBackPressedDispatcher.addCallback(this@MainActivity, closeDrawerCallback)
+    drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
+      override fun onDrawerOpened(drawerView: View) {
+        closeDrawerCallback.isEnabled = true
+      }
+
+      override fun onDrawerClosed(drawerView: View) {
+        closeDrawerCallback.isEnabled = false
+      }
+    })
+
+    menuButton.setOnClickListener {
+      if (!viewModel.uiState.value.isLoading) {
+        drawerLayout.openDrawer(GravityCompat.START)
+      }
+    }
+
+    navigationView.setNavigationItemSelectedListener { item ->
+      drawerLayout.closeDrawer(GravityCompat.START)
+      if (!viewModel.uiState.value.isLoading) {
+        when (item.itemId) {
+          R.id.nav_sales -> startActivity(Intent(this@MainActivity, ConceptSalesActivity::class.java))
+          R.id.nav_members -> startActivity(Intent(this@MainActivity, MembersActivity::class.java))
+          R.id.nav_logout -> viewModel.requestSignOut()
+        }
+      }
+      false
+    }
   }
 
   private fun configureLists() = with(binding) {
@@ -180,11 +229,18 @@ class MainActivity : AppCompatActivity() {
     loginContainer.visibility = if (state.isAuthenticated) View.GONE else View.VISIBLE
     dashboardContainer.visibility = if (state.isAuthenticated) View.VISIBLE else View.GONE
     progressIndicator.visibility = if (state.isLoading) View.VISIBLE else View.GONE
+    drawerLayout.setDrawerLockMode(
+      if (state.isAuthenticated) {
+        DrawerLayout.LOCK_MODE_UNLOCKED
+      } else {
+        drawerLayout.closeDrawers()
+        DrawerLayout.LOCK_MODE_LOCKED_CLOSED
+      },
+    )
     loginButton.isEnabled = !state.isLoading
     refreshButton.isEnabled = !state.isLoading
-    membersButton.isEnabled = !state.isLoading
+    menuButton.isEnabled = !state.isLoading
     applyMovementFilter.isEnabled = !state.isLoading
-    logoutButton.isEnabled = !state.isLoading
     syncNowButton.isEnabled = !state.isLoading
     auditSyncButton.isEnabled = !state.isLoading
 
@@ -403,10 +459,32 @@ class MainActivity : AppCompatActivity() {
   }
 
   private fun openPaymentForm(payment: PaymentSummary) {
+    if (payment.isMultiItemOrGenericSale) {
+      paymentForm.launch(
+        Intent(this, ConceptSaleFormActivity::class.java).apply {
+          putExtra(ConceptSaleFormActivity.EXTRA_PAYMENT_ID, payment.id)
+          putExtra(ConceptSaleFormActivity.EXTRA_MEMBER_ID, payment.memberId)
+          putExtra(ConceptSaleFormActivity.EXTRA_IS_GENERIC_MEMBER, payment.isGenericMember)
+          putExtra(ConceptSaleFormActivity.EXTRA_CUSTOMER_NAME, payment.customerName)
+          putExtra(ConceptSaleFormActivity.EXTRA_CONCEPT_ID, payment.conceptId)
+          putExtra(ConceptSaleFormActivity.EXTRA_QUANTITY, payment.quantity)
+          payment.unitPrice?.let { putExtra(ConceptSaleFormActivity.EXTRA_UNIT_PRICE, it) }
+          putExtra(ConceptSaleFormActivity.EXTRA_AMOUNT_PAID, payment.amount)
+          putExtra(ConceptSaleFormActivity.EXTRA_PENDING_AMOUNT, payment.pendingAmount)
+          putExtra(ConceptSaleFormActivity.EXTRA_CURRENCY, payment.currency)
+          putExtra(ConceptSaleFormActivity.EXTRA_PAID_ON, payment.paidOn)
+          putExtra(ConceptSaleFormActivity.EXTRA_METHOD, payment.paymentMethod)
+          putExtra(ConceptSaleFormActivity.EXTRA_REFERENCE, payment.reference)
+          putExtra(ConceptSaleFormActivity.EXTRA_NOTES, payment.notes)
+        },
+      )
+      return
+    }
     paymentForm.launch(
       Intent(this, PaymentFormActivity::class.java).apply {
         putExtra(PaymentFormActivity.EXTRA_PAYMENT_ID, payment.id)
         putExtra(PaymentFormActivity.EXTRA_MEMBER_ID, payment.memberId)
+        putExtra(PaymentFormActivity.EXTRA_CONCEPT_ID, payment.conceptId)
         putExtra(PaymentFormActivity.EXTRA_AMOUNT, payment.amount)
         putExtra(PaymentFormActivity.EXTRA_CURRENCY, payment.currency)
         putExtra(PaymentFormActivity.EXTRA_PAID_ON, payment.paidOn)
@@ -436,7 +514,7 @@ class MainActivity : AppCompatActivity() {
     MaterialAlertDialogBuilder(this)
       .setTitle("Registrar abono")
       .setMessage(
-        "Miembro: ${payment.memberName}\n" +
+        "Cliente: ${payment.displayCustomerName}\n" +
           "Abonado hasta hoy: ${CurrencyFormatter.formatCurrency(payment.amount, currency)}\n" +
           "Saldo pendiente: ${CurrencyFormatter.formatCurrency(payment.pendingAmount, currency)}",
       )
@@ -462,7 +540,7 @@ class MainActivity : AppCompatActivity() {
   private fun confirmDelete(payment: PaymentSummary) {
     MaterialAlertDialogBuilder(this)
       .setTitle(R.string.delete_payment_title)
-      .setMessage(getString(R.string.delete_payment_message, payment.memberName))
+      .setMessage(getString(R.string.delete_payment_message, payment.displayCustomerName))
       .setNegativeButton(R.string.cancel, null)
       .setPositiveButton(R.string.delete) { _, _ -> viewModel.deletePayment(payment.id) }
       .show()

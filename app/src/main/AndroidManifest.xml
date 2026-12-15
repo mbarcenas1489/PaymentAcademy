@@ -23,6 +23,18 @@
                 android:resource="@xml/file_paths" />
         </provider>
         <activity
+            android:name=".ConceptsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ConceptSaleFormActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ConceptSalesActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
             android:name=".PaymentFormActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />

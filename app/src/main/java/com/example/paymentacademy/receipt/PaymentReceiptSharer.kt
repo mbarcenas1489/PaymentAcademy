@@ -30,11 +30,14 @@ data class PaymentReceiptData(
   val paidOn: String,
   val paymentType: String,
   val paymentMethod: String,
-  val validFrom: String,
-  val validUntil: String,
+  val validFrom: String? = null,
+  val validUntil: String? = null,
   val reference: String?,
   val receiptNumber: String? = null,
   val memberDocument: String? = null,
+  val quantity: Int = 1,
+  val unitPrice: Double? = null,
+  val isConceptSale: Boolean = false,
 )
 
 object PaymentReceiptSharer {
@@ -47,18 +50,22 @@ object PaymentReceiptSharer {
   fun share(context: Context, payment: PaymentSummary): Boolean = share(
     context,
     PaymentReceiptData(
-      memberName = payment.memberName,
+      memberName = payment.displayCustomerName,
       amount = payment.amount,
       pendingAmount = payment.pendingAmount,
       currency = payment.currency,
       paidOn = payment.paidOn,
-      paymentType = paymentTypeLabel(context, payment.paymentType),
+      paymentType = payment.conceptName?.takeIf { it.isNotBlank() }
+        ?: paymentTypeLabel(context, payment.paymentType),
       paymentMethod = paymentMethodLabel(context, payment.paymentMethod),
-      validFrom = payment.validFrom ?: payment.paidOn,
-      validUntil = payment.validUntil ?: payment.paidOn,
+      validFrom = if (payment.hasValidity) payment.validFrom else null,
+      validUntil = if (payment.hasValidity) payment.validUntil else null,
       reference = payment.reference,
       receiptNumber = payment.id,
-      memberDocument = payment.memberDocument,
+      memberDocument = if (payment.isGenericMember) null else payment.memberDocument,
+      quantity = payment.quantity.coerceAtLeast(1),
+      unitPrice = payment.unitPrice,
+      isConceptSale = payment.isMultiItemOrGenericSale,
     ),
   )
 
@@ -193,11 +200,28 @@ object PaymentReceiptSharer {
       y = drawRow(canvas, paint, "DOCUMENTO", document, y)
     }
     y = drawRow(canvas, paint, "CONCEPTO", data.paymentType, y)
-    if (isPartial) {
+    if (data.isConceptSale) {
+      val qty = data.quantity.coerceAtLeast(1)
+      val resolvedUnit = data.unitPrice ?: ((data.amount + data.pendingAmount) / qty)
       y = drawRow(
         canvas,
         paint,
-        "VALOR TOTAL DEL PERÍODO",
+        "CANTIDAD Y PRECIO UNITARIO",
+        "$qty × ${CurrencyFormatter.formatCurrency(resolvedUnit, data.currency)}",
+        y,
+      )
+    }
+    if (isPartial) {
+      val hasValidityDates = !data.validFrom.isNullOrBlank() && !data.validUntil.isNullOrBlank()
+      val totalLabel = when {
+        data.isConceptSale -> "TOTAL DE LA VENTA"
+        hasValidityDates -> "VALOR TOTAL DEL PERÍODO"
+        else -> "VALOR TOTAL DEL CONCEPTO"
+      }
+      y = drawRow(
+        canvas,
+        paint,
+        totalLabel,
         CurrencyFormatter.formatCurrency(data.amount + data.pendingAmount, data.currency),
         y,
       )
@@ -211,13 +235,15 @@ object PaymentReceiptSharer {
     }
     y = drawRow(canvas, paint, "MÉTODO", data.paymentMethod, y)
     y = drawRow(canvas, paint, "FECHA DE PAGO", formatDate(data.paidOn), y)
-    y = drawRow(
-      canvas,
-      paint,
-      "VIGENCIA",
-      "${formatDate(data.validFrom)} – ${formatDate(data.validUntil)}",
-      y,
-    )
+    if (!data.validFrom.isNullOrBlank() && !data.validUntil.isNullOrBlank()) {
+      y = drawRow(
+        canvas,
+        paint,
+        "VIGENCIA",
+        "${formatDate(data.validFrom)} – ${formatDate(data.validUntil)}",
+        y,
+      )
+    }
     data.reference?.takeIf { it.isNotBlank() }?.let { reference ->
       drawRow(canvas, paint, "REFERENCIA", reference, y)
     }
@@ -318,6 +344,7 @@ object PaymentReceiptSharer {
       "enrollment" -> R.string.type_enrollment
       "class_package" -> R.string.type_class_package
       "personal_training" -> R.string.type_personal_training
+      "concept" -> R.string.type_concept
       else -> R.string.type_other
     },
   )

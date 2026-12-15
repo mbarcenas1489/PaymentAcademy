@@ -10,10 +10,10 @@ import org.junit.Test
 
 class PendingSyncSummaryTest {
   @Test
-  fun `total includes pending members and payments`() {
-    val summary = PendingSyncSummary(memberCount = 2, paymentCount = 3)
+  fun `total includes pending members, payments and concepts`() {
+    val summary = PendingSyncSummary(memberCount = 2, paymentCount = 3, conceptCount = 4)
 
-    assertEquals(5, summary.totalCount)
+    assertEquals(9, summary.totalCount)
     assertTrue(summary.hasPendingChanges)
   }
 
